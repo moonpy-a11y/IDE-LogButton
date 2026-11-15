@@ -26,6 +26,13 @@ The project also includes an optional authentication broker for Google and Apple
 - Issues: https://github.com/moonpy-a11y/IDE-LogButton/issues
 - Project tracking: https://github.com/moonpy-a11y/IDE-LogButton/projects
 
+## Roadmap and status
+
+- [Open issues](https://github.com/moonpy-a11y/IDE-LogButton/issues?q=is%3Aissue+is%3Aopen)
+- [Milestone: v01.0 - IDE Button interface](https://github.com/moonpy-a11y/IDE-LogButton/milestone/1)
+- Completed: [multi-provider authentication for Google, Apple, and GitHub Enterprise (#5)](https://github.com/moonpy-a11y/IDE-LogButton/issues/5)
+- Completed: [automated tests for GitHub auth permission edge cases (#2)](https://github.com/moonpy-a11y/IDE-LogButton/issues/2)
+
 ## VS Code
 
 - Install [GitHub CLI](https://cli.github.com/) and make sure `gh` is available on the VS Code extension host's `PATH`.
