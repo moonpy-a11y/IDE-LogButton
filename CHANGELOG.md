@@ -6,4 +6,5 @@ Check [Keep a Changelog](http://keepachangelog.com/) for recommendations on how 
 
 ## [Unreleased]
 
+- Parallelize workspace repository synchronization with bounded concurrency while preserving per-repository errors.
 - Initial release

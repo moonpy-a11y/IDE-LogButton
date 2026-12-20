@@ -37,6 +37,8 @@ type GitRepository = {
 	sync(): Promise<void>;
 };
 
+const repositorySyncConcurrency = 4;
+
 type GitApi = {
 	repositories: readonly GitRepository[];
 };
@@ -249,6 +251,40 @@ function runGhCommand(args: string[]): Promise<void> {
 	});
 }
 
+export async function syncRepositories(
+	repositories: readonly GitRepository[],
+): Promise<{ syncedCount: number; failures: string[] }> {
+	let nextRepositoryIndex = 0;
+	let syncedCount = 0;
+	const failures: (string | undefined)[] = new Array(repositories.length);
+
+	const syncNextRepository = async (): Promise<void> => {
+		while (nextRepositoryIndex < repositories.length) {
+			const index = nextRepositoryIndex;
+			nextRepositoryIndex += 1;
+			const repository = repositories[index];
+			if (repository.state.remotes.length === 0) {
+				continue;
+			}
+
+			try {
+				await repository.sync();
+				syncedCount += 1;
+			} catch (error) {
+				failures[index] = `${repository.rootUri.fsPath}: ${getErrorMessage(error)}`;
+			}
+		}
+	};
+
+	const workerCount = Math.min(repositorySyncConcurrency, repositories.length);
+	await Promise.all(Array.from({ length: workerCount }, () => syncNextRepository()));
+
+	return {
+		syncedCount,
+		failures: failures.filter((failure): failure is string => failure !== undefined),
+	};
+}
+
 async function syncWorkspaceRepositories(showSuccess: boolean): Promise<void> {
 	const gitExtension = vscode.extensions.getExtension<GitExtension>('vscode.git');
 	if (!gitExtension) {
@@ -263,19 +299,7 @@ async function syncWorkspaceRepositories(showSuccess: boolean): Promise<void> {
 		return;
 	}
 
-	const failures: string[] = [];
-	let syncedCount = 0;
-	for (const repository of repositories) {
-		if (repository.state.remotes.length === 0) {
-			continue;
-		}
-		try {
-			await repository.sync();
-			syncedCount += 1;
-		} catch (error) {
-			failures.push(`${repository.rootUri.fsPath}: ${getErrorMessage(error)}`);
-		}
-	}
+	const { failures, syncedCount } = await syncRepositories(repositories);
 
 	if (failures.length > 0) {
 		throw new Error(failures.join('; '));
