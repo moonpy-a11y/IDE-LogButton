@@ -285,6 +285,59 @@ export async function syncRepositories(
 	};
 }
 
+export function createSyncCoordinator(operation: (showSuccess: boolean) => Promise<void>) {
+	let activeSync: Promise<void> | undefined;
+	let rerunRequested = false;
+	let pendingShowSuccess = false;
+	let syncStarted = false;
+
+	return (showSuccess: boolean): Promise<void> => {
+		if (activeSync) {
+			pendingShowSuccess ||= showSuccess;
+			if (syncStarted) {
+				rerunRequested = true;
+			}
+			return activeSync;
+		}
+
+		let showSuccessForRun = showSuccess;
+		syncStarted = false;
+		const runSyncs = async (): Promise<void> => {
+			let lastError: unknown;
+			let failed = false;
+			try {
+				do {
+					rerunRequested = false;
+					if (!syncStarted) {
+						showSuccessForRun ||= pendingShowSuccess;
+					} else {
+						showSuccessForRun = pendingShowSuccess;
+					}
+					pendingShowSuccess = false;
+					syncStarted = true;
+					try {
+						await operation(showSuccessForRun);
+						failed = false;
+					} catch (error) {
+						lastError = error;
+						failed = true;
+					}
+					showSuccessForRun = pendingShowSuccess;
+				} while (rerunRequested);
+
+				if (failed) {
+					throw lastError;
+				}
+			} finally {
+				activeSync = undefined;
+			}
+		};
+
+		activeSync = Promise.resolve().then(runSyncs);
+		return activeSync;
+	};
+}
+
 async function syncWorkspaceRepositories(showSuccess: boolean): Promise<void> {
 	const gitExtension = vscode.extensions.getExtension<GitExtension>('vscode.git');
 	if (!gitExtension) {
@@ -496,7 +549,9 @@ export function activate(context: vscode.ExtensionContext) {
 
 	let activeTaskName: string | undefined;
 	let activeTaskExitCode: number | undefined;
+	let statusRequestVersion = 0;
 	const updateStatusBar = async () => {
+		const requestVersion = ++statusRequestVersion;
 		if (activeTaskName) {
 			return;
 		}
@@ -504,7 +559,7 @@ export function activate(context: vscode.ExtensionContext) {
 		try {
 			const host = getConfiguredGitHubHost();
 			const output = await getGhAuthStatus(host);
-			if (activeTaskName) {
+			if (activeTaskName || requestVersion !== statusRequestVersion) {
 				return;
 			}
 			const state = getGitHubAccessState(getActiveGitHubAccount(output, host));
@@ -513,7 +568,7 @@ export function activate(context: vscode.ExtensionContext) {
 			statusBarItem.command = state.command;
 			statusBarItem.accessibilityInformation = getStatusBarAccessibilityInfo(state.accountLabel);
 		} catch (error) {
-			if (activeTaskName) {
+			if (activeTaskName || requestVersion !== statusRequestVersion) {
 				return;
 			}
 			const state = getGitHubAccessState(undefined, error);
@@ -524,12 +579,19 @@ export function activate(context: vscode.ExtensionContext) {
 		}
 	};
 
+	const requestGitSync = createSyncCoordinator(async showSuccess => {
+		const host = getConfiguredGitHubHost();
+		await runGhCommand(['auth', 'setup-git', '--hostname', host]);
+		await syncWorkspaceRepositories(showSuccess);
+	});
+
 	const runAuthTask = async (name: string, args: string[]) => {
 		if (activeTaskName) {
 			vscode.window.showInformationMessage('A GitHub CLI authentication task is already running.');
 			return;
 		}
 
+		statusRequestVersion += 1;
 		const task = new vscode.Task(
 			{ type: 'shell' },
 			vscode.TaskScope.Global,
@@ -563,9 +625,7 @@ export function activate(context: vscode.ExtensionContext) {
 
 	const sync = vscode.commands.registerCommand(syncCommand, async () => {
 		try {
-			const host = getConfiguredGitHubHost();
-			await runGhCommand(['auth', 'setup-git', '--hostname', host]);
-			await syncWorkspaceRepositories(true);
+			await requestGitSync(true);
 		} catch (error) {
 			vscode.window.showErrorMessage(`Git sync failed: ${getErrorMessage(error)}`);
 		}
@@ -586,15 +646,9 @@ export function activate(context: vscode.ExtensionContext) {
 		activeTaskExitCode = undefined;
 		void updateStatusBar();
 		if (shouldSync) {
-			void (async () => {
-				try {
-					const host = getConfiguredGitHubHost();
-					await runGhCommand(['auth', 'setup-git', '--hostname', host]);
-					await syncWorkspaceRepositories(true);
-				} catch (error) {
-					vscode.window.showErrorMessage(`Git sync failed: ${getErrorMessage(error)}`);
-				}
-			})();
+			void requestGitSync(true).catch(error => {
+				vscode.window.showErrorMessage(`Git sync failed: ${getErrorMessage(error)}`);
+			});
 		}
 	});
 
@@ -618,8 +672,7 @@ export function activate(context: vscode.ExtensionContext) {
 		void getGhAuthStatus(host)
 			.then(async output => {
 				if (getActiveGitHubAccount(output, host)) {
-					await runGhCommand(['auth', 'setup-git', '--hostname', host]);
-					return syncWorkspaceRepositories(false);
+					return requestGitSync(false);
 				}
 				return undefined;
 			})
