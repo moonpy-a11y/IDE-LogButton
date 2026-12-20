@@ -6,5 +6,6 @@ Check [Keep a Changelog](http://keepachangelog.com/) for recommendations on how 
 
 ## [Unreleased]
 
+- Serialize Git setup and workspace sync requests, coalescing concurrent triggers and avoiding stale status updates.
 - Parallelize workspace repository synchronization with bounded concurrency while preserving per-repository errors.
 - Initial release

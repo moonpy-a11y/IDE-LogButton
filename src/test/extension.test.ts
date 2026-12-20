@@ -3,6 +3,7 @@ import * as assert from 'assert';
 import * as vscode from 'vscode';
 
 import {
+	createSyncCoordinator,
 	getActiveGitHubAccount,
 	getGitHubAccessState,
 	syncRepositories,
@@ -147,5 +148,56 @@ suite('GitHub Sign In', () => {
 		}];
 
 		assert.deepStrictEqual(await syncRepositories(repositories), { syncedCount: 0, failures: [] });
+	});
+
+	test('coalesces overlapping manual, launch, and task-completion sync requests', async () => {
+		const showSuccessValues: boolean[] = [];
+		const resolvers: Array<() => void> = [];
+		let running = 0;
+		let maximumRunning = 0;
+		const requestSync = createSyncCoordinator(async showSuccess => {
+			showSuccessValues.push(showSuccess);
+			running += 1;
+			maximumRunning = Math.max(maximumRunning, running);
+			await new Promise<void>(resolve => resolvers.push(resolve));
+			running -= 1;
+		});
+
+		const manualSync = requestSync(true);
+		const duplicateManualSync = requestSync(true);
+		await new Promise<void>(resolve => setImmediate(resolve));
+		assert.deepStrictEqual(showSuccessValues, [true]);
+
+		const launchSync = requestSync(false);
+		const taskCompletionSync = requestSync(true);
+		resolvers.shift()?.();
+		await new Promise<void>(resolve => setImmediate(resolve));
+		assert.deepStrictEqual(showSuccessValues, [true, true]);
+		assert.strictEqual(maximumRunning, 1);
+
+		resolvers.shift()?.();
+		await Promise.all([manualSync, duplicateManualSync, launchSync, taskCompletionSync]);
+		assert.strictEqual(maximumRunning, 1);
+		assert.strictEqual(resolvers.length, 0);
+	});
+
+	test('runs a queued sync request even when the active sync fails', async () => {
+		let attempts = 0;
+		let rejectFirstAttempt: ((error: Error) => void) | undefined;
+		const requestSync = createSyncCoordinator(async () => {
+			attempts += 1;
+			if (attempts === 1) {
+				await new Promise<void>((_resolve, reject) => {
+					rejectFirstAttempt = reject;
+				});
+			}
+		});
+
+		const activeSync = requestSync(false);
+		await new Promise<void>(resolve => setImmediate(resolve));
+		requestSync(true);
+		rejectFirstAttempt?.(new Error('first sync failed'));
+		await activeSync;
+		assert.strictEqual(attempts, 2);
 	});
 });
