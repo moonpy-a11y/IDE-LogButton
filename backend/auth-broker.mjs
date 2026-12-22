@@ -19,6 +19,117 @@ const googleIssuer = 'https://accounts.google.com';
 const appleIssuer = 'https://appleid.apple.com';
 const githubApiVersion = '2022-11-28';
 
+class ExpiryQueue {
+	constructor(onExpire) {
+		this.onExpire = onExpire;
+		this.nodes = new Map();
+		this.heap = [];
+		this.timer = undefined;
+	}
+
+	schedule(key, expiresAt) {
+		this.cancel(key);
+		const node = { key, expiresAt };
+		this.nodes.set(key, node);
+		this.heap.push(node);
+		this.bubbleUp(this.heap.length - 1);
+		this.reschedule();
+	}
+
+	cancel(key) {
+		const node = this.nodes.get(key);
+		if (!node) {
+			return;
+		}
+		this.nodes.delete(key);
+		const index = this.heap.indexOf(node);
+		if (index !== -1) {
+			this.removeAt(index);
+		}
+		this.reschedule();
+	}
+
+	clear() {
+		if (this.timer) {
+			clearTimeout(this.timer);
+			this.timer = undefined;
+		}
+		this.nodes.clear();
+		this.heap.length = 0;
+	}
+
+	removeAt(index) {
+		const last = this.heap.pop();
+		if (index >= this.heap.length) {
+			return;
+		}
+		this.heap[index] = last;
+		const parent = Math.floor((index - 1) / 2);
+		if (index > 0 && this.heap[index].expiresAt < this.heap[parent].expiresAt) {
+			this.bubbleUp(index);
+		} else {
+			this.bubbleDown(index);
+		}
+	}
+
+	bubbleUp(index) {
+		while (index > 0) {
+			const parent = Math.floor((index - 1) / 2);
+			if (this.heap[parent].expiresAt <= this.heap[index].expiresAt) {
+				break;
+			}
+			[this.heap[parent], this.heap[index]] = [this.heap[index], this.heap[parent]];
+			index = parent;
+		}
+	}
+
+	bubbleDown(index) {
+		for (;;) {
+			const left = index * 2 + 1;
+			const right = left + 1;
+			let smallest = index;
+			if (left < this.heap.length && this.heap[left].expiresAt < this.heap[smallest].expiresAt) {
+				smallest = left;
+			}
+			if (right < this.heap.length && this.heap[right].expiresAt < this.heap[smallest].expiresAt) {
+				smallest = right;
+			}
+			if (smallest === index) {
+				break;
+			}
+			[this.heap[index], this.heap[smallest]] = [this.heap[smallest], this.heap[index]];
+			index = smallest;
+		}
+	}
+
+	reschedule() {
+		if (this.timer) {
+			clearTimeout(this.timer);
+			this.timer = undefined;
+		}
+		if (this.heap.length === 0) {
+			return;
+		}
+		const delay = Math.max(0, this.heap[0].expiresAt - Date.now());
+		this.timer = setTimeout(() => this.expireDue(), Math.min(delay, 2_147_483_647));
+		this.timer.unref();
+	}
+
+	expireDue() {
+		this.timer = undefined;
+		const now = Date.now();
+		while (this.heap.length > 0 && this.heap[0].expiresAt <= now) {
+			const node = this.heap[0];
+			this.removeAt(0);
+			if (this.nodes.get(node.key) === node) {
+				this.nodes.delete(node.key);
+				this.onExpire(node.key);
+			}
+		}
+		this.reschedule();
+	}
+}
+
 export function getConfig(env = process.env) {
 	const githubHost = (env.GITHUB_HOST || 'github.com').trim().toLowerCase();
 	if (!/^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)(?:\.(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?))*$/.test(githubHost)) {
@@ -102,6 +213,22 @@ export function createAuthBroker(config, { fetchImpl = fetch, databasePath = con
 	const providerStates = new Map();
 	const pendingResults = new Map();
 	const jwks = new Map();
+	const githubExpiry = new ExpiryQueue(state => githubStates.delete(state));
+	const providerExpiry = new ExpiryQueue(state => providerStates.delete(state));
+	const pendingExpiry = new ExpiryQueue(code => pendingResults.delete(code));
+	const insertIdentityLink = database.prepare(`
+		INSERT INTO identity_links (provider, provider_subject, github_host, github_id, github_login, linked_at)
+		VALUES (?, ?, ?, ?, ?, ?)
+		ON CONFLICT (provider, provider_subject) DO UPDATE SET
+			github_login = excluded.github_login,
+			linked_at = excluded.linked_at
+		WHERE identity_links.github_host = excluded.github_host
+		  AND identity_links.github_id = excluded.github_id
+		RETURNING provider
+	`);
+	const providerLinks = database.prepare(
+		'SELECT provider FROM identity_links WHERE github_host = ? AND github_id = ? ORDER BY provider',
+	);
 
 	function json(response, status, value) {
 		response.writeHead(status, {
@@ -132,8 +259,10 @@ export function createAuthBroker(config, { fetchImpl = fetch, databasePath = con
 
 	function removeFlow(flow) {
 		githubStates.delete(flow.githubState);
+		githubExpiry.cancel(flow.githubState);
 		if (flow.providerState) {
 			providerStates.delete(flow.providerState);
+			providerExpiry.cancel(flow.providerState);
 		}
 	}
 
@@ -273,20 +402,9 @@ export function createAuthBroker(config, { fetchImpl = fetch, databasePath = con
 	}
 
 	function saveIdentityLink(flow, subject) {
-		const existing = database.prepare(
-			'SELECT github_host, github_id FROM identity_links WHERE provider = ? AND provider_subject = ?',
-		).get(flow.provider, subject);
-		if (existing && (existing.github_host !== config.githubHost || existing.github_id !== flow.githubUser.id)) {
-			throw new Error('identity_link_conflict');
-		}
 		try {
-			database.prepare(`
-				INSERT INTO identity_links (provider, provider_subject, github_host, github_id, github_login, linked_at)
-				VALUES (?, ?, ?, ?, ?, ?)
-				ON CONFLICT (provider, provider_subject) DO UPDATE SET
-					github_login = excluded.github_login,
-					linked_at = excluded.linked_at
-			`).run(
+			database.exec('BEGIN IMMEDIATE');
+			const linked = insertIdentityLink.get(
 				flow.provider,
 				subject,
 				config.githubHost,
@@ -294,15 +412,22 @@ export function createAuthBroker(config, { fetchImpl = fetch, databasePath = con
 				flow.githubUser.login,
 				new Date().toISOString(),
 			);
+			if (!linked) {
+				database.exec('ROLLBACK');
+				throw new Error('identity_link_conflict');
+			}
+			const linkedProviders = providerLinks.all(config.githubHost, flow.githubUser.id).map(row => row.provider);
+			database.exec('COMMIT');
+			return linkedProviders;
 		} catch (error) {
+			try {
+				database.exec('ROLLBACK');
+			} catch {}
 			if (error instanceof Error && /UNIQUE constraint failed/.test(error.message)) {
 				throw new Error('identity_link_conflict');
 			}
 			throw error;
 		}
-		return database.prepare(
-			'SELECT provider FROM identity_links WHERE github_host = ? AND github_id = ? ORDER BY provider',
-		).all(config.githubHost, flow.githubUser.id).map(row => row.provider);
 	}
 
 	async function handleStart(request, response, requestUrl) {
@@ -328,6 +453,7 @@ export function createAuthBroker(config, { fetchImpl = fetch, databasePath = con
 			createdAt: Date.now(),
 		};
 		githubStates.set(flow.githubState, flow);
+		githubExpiry.schedule(flow.githubState, flow.createdAt + flowLifetimeMs);
 		json(response, 200, { authorizationUrl: githubAuthorizeUrl(flow.githubState) });
 	}
 
@@ -335,6 +461,11 @@ export function createAuthBroker(config, { fetchImpl = fetch, databasePath = con
 		const state = requestUrl.searchParams.get('state');
 		const flow = githubStates.get(state);
 		if (!flow) {
+			json(response, 400, { error: 'invalid_or_expired_state' });
+			return;
+		}
+		if (Date.now() - flow.createdAt >= flowLifetimeMs) {
+			removeFlow(flow);
 			json(response, 400, { error: 'invalid_or_expired_state' });
 			return;
 		}
@@ -348,7 +479,9 @@ export function createAuthBroker(config, { fetchImpl = fetch, databasePath = con
 			flow.providerState = randomBytes(32).toString('base64url');
 			flow.nonce = randomBytes(32).toString('base64url');
 			providerStates.set(flow.providerState, flow);
+			providerExpiry.schedule(flow.providerState, flow.createdAt + flowLifetimeMs);
 			githubStates.delete(flow.githubState);
+			githubExpiry.cancel(flow.githubState);
 			redirect(response, providerAuthorizeUrl(flow));
 		} catch (error) {
 			console.error('GitHub account verification failed:', error instanceof Error ? error.message : 'unknown error');
@@ -363,6 +496,11 @@ export function createAuthBroker(config, { fetchImpl = fetch, databasePath = con
 		const state = params.get('state');
 		const flow = providerStates.get(state);
 		if (!flow || flow.provider !== provider) {
+			json(response, 400, { error: 'invalid_or_expired_state' });
+			return;
+		}
+		if (Date.now() - flow.createdAt >= flowLifetimeMs) {
+			removeFlow(flow);
 			json(response, 400, { error: 'invalid_or_expired_state' });
 			return;
 		}
@@ -383,6 +521,7 @@ export function createAuthBroker(config, { fetchImpl = fetch, databasePath = con
 				providers,
 				expiresAt: Date.now() + resultLifetimeMs,
 			});
+			pendingExpiry.schedule(code, pendingResults.get(code).expiresAt);
 			removeFlow(flow);
 			redirect(response, callbackUrl({ state: flow.clientState, code }));
 		} catch (error) {
@@ -410,6 +549,7 @@ export function createAuthBroker(config, { fetchImpl = fetch, databasePath = con
 		}
 		const result = pendingResults.get(body.code);
 		pendingResults.delete(body.code);
+		pendingExpiry.cancel(body.code);
 		if (!result || result.expiresAt < Date.now() || !constantTimeEqual(result.clientState, body.client_state)) {
 			json(response, 400, { error: 'invalid_or_expired_auth_code' });
 			return;
@@ -446,27 +586,10 @@ export function createAuthBroker(config, { fetchImpl = fetch, databasePath = con
 		}
 	});
 
-	const cleanup = setInterval(() => {
-		const now = Date.now();
-		for (const [state, flow] of githubStates) {
-			if (now - flow.createdAt > flowLifetimeMs) {
-				githubStates.delete(state);
-			}
-		}
-		for (const [state, flow] of providerStates) {
-			if (now - flow.createdAt > flowLifetimeMs) {
-				providerStates.delete(state);
-			}
-		}
-		for (const [code, result] of pendingResults) {
-			if (result.expiresAt < now) {
-				pendingResults.delete(code);
-			}
-		}
-	}, 30_000);
-	cleanup.unref();
 	server.on('close', () => {
-		clearInterval(cleanup);
+		githubExpiry.clear();
+		providerExpiry.clear();
+		pendingExpiry.clear();
 		database.close();
 	});
 
