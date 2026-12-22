@@ -6,6 +6,8 @@ Check [Keep a Changelog](http://keepachangelog.com/) for recommendations on how 
 
 ## [Unreleased]
 
+- Replace broad auth-state cleanup scans with per-entry expiry queues.
+- Bound identity-link writes and provider lookups in one SQLite transaction.
 - Serialize Git setup and workspace sync requests, coalescing concurrent triggers and avoiding stale status updates.
 - Parallelize workspace repository synchronization with bounded concurrency while preserving per-repository errors.
 - Initial release
