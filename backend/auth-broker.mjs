@@ -14,6 +14,8 @@ import {
 
 const flowLifetimeMs = 5 * 60 * 1000;
 const resultLifetimeMs = 60 * 1000;
+const appleClientSecretLifetimeSeconds = 5 * 60;
+const appleClientSecretRefreshSkewMs = 30 * 1000;
 const supportedProviders = new Set(['google', 'apple']);
 const googleIssuer = 'https://accounts.google.com';
 const appleIssuer = 'https://appleid.apple.com';
@@ -191,7 +193,12 @@ function isLoopback(hostname) {
 	return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]';
 }
 
-export function createAuthBroker(config, { fetchImpl = fetch, databasePath = config.databasePath } = {}) {
+export function createAuthBroker(config, {
+	fetchImpl = fetch,
+	databasePath = config.databasePath,
+	now = Date.now,
+	importPKCS8Impl = importPKCS8,
+} = {}) {
 	const absoluteDatabasePath = resolve(databasePath);
 	mkdirSync(dirname(absoluteDatabasePath), { recursive: true, mode: 0o700 });
 	const database = new DatabaseSync(absoluteDatabasePath);
@@ -213,6 +220,11 @@ export function createAuthBroker(config, { fetchImpl = fetch, databasePath = con
 	const providerStates = new Map();
 	const pendingResults = new Map();
 	const jwks = new Map();
+	let appleSigningKey;
+	let appleSigningKeyPromise;
+	let appleClientSecret;
+	let appleClientSecretExpiresAt = 0;
+	let appleClientSecretPromise;
 	const githubExpiry = new ExpiryQueue(state => githubStates.delete(state));
 	const providerExpiry = new ExpiryQueue(state => providerStates.delete(state));
 	const pendingExpiry = new ExpiryQueue(code => pendingResults.delete(code));
@@ -341,15 +353,47 @@ export function createAuthBroker(config, { fetchImpl = fetch, databasePath = con
 		return { id: String(user.id), login: user.login };
 	}
 
+	async function getAppleSigningKey() {
+		if (appleSigningKey) {
+			return appleSigningKey;
+		}
+		if (!appleSigningKeyPromise) {
+			appleSigningKeyPromise = importPKCS8Impl(config.applePrivateKey, 'ES256')
+				.then(key => {
+					appleSigningKey = key;
+					return key;
+				})
+				.finally(() => {
+					appleSigningKeyPromise = undefined;
+				});
+		}
+		return appleSigningKeyPromise;
+	}
+
 	async function createAppleClientSecret() {
-		return new SignJWT({})
-			.setProtectedHeader({ alg: 'ES256', kid: config.appleKeyId })
-			.setIssuer(config.appleTeamId)
-			.setIssuedAt()
-			.setExpirationTime('5m')
-			.setAudience(appleIssuer)
-			.setSubject(config.appleClientId)
-			.sign(await importPKCS8(config.applePrivateKey, 'ES256'));
+		if (appleClientSecret && appleClientSecretExpiresAt - now() > appleClientSecretRefreshSkewMs) {
+			return appleClientSecret;
+		}
+		if (!appleClientSecretPromise) {
+			appleClientSecretPromise = (async () => {
+				const issuedAt = Math.floor(now() / 1000);
+				const expiresAt = issuedAt + appleClientSecretLifetimeSeconds;
+				const token = await new SignJWT({})
+					.setProtectedHeader({ alg: 'ES256', kid: config.appleKeyId })
+					.setIssuer(config.appleTeamId)
+					.setIssuedAt(issuedAt)
+					.setExpirationTime(expiresAt)
+					.setAudience(appleIssuer)
+					.setSubject(config.appleClientId)
+					.sign(await getAppleSigningKey());
+				appleClientSecret = token;
+				appleClientSecretExpiresAt = expiresAt * 1000;
+				return token;
+			})().finally(() => {
+				appleClientSecretPromise = undefined;
+			});
+		}
+		return appleClientSecretPromise;
 	}
 
 	async function exchangeProviderCode(flow, code) {

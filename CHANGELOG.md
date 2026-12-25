@@ -6,6 +6,9 @@ Check [Keep a Changelog](http://keepachangelog.com/) for recommendations on how 
 
 ## [Unreleased]
 
+## [1.2.3] - 2026-12-25
+
+- Cache Apple client-secret JWTs and the imported signing key across authorization callbacks.
 - Replace broad auth-state cleanup scans with per-entry expiry queues.
 - Bound identity-link writes and provider lookups in one SQLite transaction.
 - Serialize Git setup and workspace sync requests, coalescing concurrent triggers and avoiding stale status updates.
