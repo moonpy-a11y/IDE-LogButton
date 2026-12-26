@@ -3,6 +3,7 @@ import * as assert from 'assert';
 import * as vscode from 'vscode';
 
 import {
+	createGhAuthStatusCoordinator,
 	createSyncCoordinator,
 	getActiveGitHubAccount,
 	getGitHubAccessState,
@@ -200,4 +201,82 @@ suite('GitHub Sign In', () => {
 		await activeSync;
 		assert.strictEqual(attempts, 2);
 	});
+
+		test('deduplicates simultaneous GitHub CLI status refreshes', async () => {
+			let calls = 0;
+			let resolveStatus: ((output: string) => void) | undefined;
+			const coordinator = createGhAuthStatusCoordinator(
+				async () => {
+					calls += 1;
+					return new Promise<string>(resolve => {
+						resolveStatus = resolve;
+					});
+				},
+				() => false,
+			);
+
+			const first = coordinator.refresh('github.com');
+			const second = coordinator.refresh('github.com');
+			assert.strictEqual(first, second);
+			assert.strictEqual(calls, 1);
+			resolveStatus?.('status');
+			assert.strictEqual(await first, 'status');
+			assert.strictEqual(await second, 'status');
+		});
+
+		test('caches recent GitHub CLI status for focus refreshes', async () => {
+			let now = 1_000;
+			let calls = 0;
+			const coordinator = createGhAuthStatusCoordinator(
+				async () => {
+					calls += 1;
+					return `status-${calls}`;
+				},
+				() => false,
+				{ cacheLifetimeMs: 5_000, now: () => now },
+			);
+
+			assert.strictEqual(await coordinator.refresh('github.com'), 'status-1');
+			now += 4_000;
+			assert.strictEqual(await coordinator.refresh('github.com'), 'status-1');
+			assert.strictEqual(calls, 1);
+			now += 1_001;
+			assert.strictEqual(await coordinator.refresh('github.com'), 'status-2');
+			assert.strictEqual(calls, 2);
+		});
+
+		test('invalidates cached status for one post-authentication refresh', async () => {
+			let calls = 0;
+			const coordinator = createGhAuthStatusCoordinator(
+				async () => `status-${++calls}`,
+				() => false,
+			);
+
+			assert.strictEqual(await coordinator.refresh('github.com'), 'status-1');
+			coordinator.invalidate();
+			const first = coordinator.refresh('github.com');
+			const second = coordinator.refresh('github.com');
+			assert.strictEqual(first, second);
+			assert.strictEqual(await first, 'status-2');
+			assert.strictEqual(await second, 'status-2');
+			assert.strictEqual(calls, 2);
+		});
+
+		test('does not start GitHub CLI status subprocesses during authentication tasks', async () => {
+			let taskActive = true;
+			let calls = 0;
+			const coordinator = createGhAuthStatusCoordinator(
+				async () => {
+					calls += 1;
+					return 'status';
+				},
+				() => taskActive,
+			);
+
+			assert.strictEqual(await coordinator.refresh('github.com'), undefined);
+			assert.strictEqual(calls, 0);
+			taskActive = false;
+			assert.strictEqual(await coordinator.refresh('github.com'), 'status');
+			assert.strictEqual(calls, 1);
+		});
 });

@@ -6,6 +6,11 @@ Check [Keep a Changelog](http://keepachangelog.com/) for recommendations on how 
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-25
+
+- Deduplicate concurrent GitHub CLI status checks across activation, focus, refresh, and launch synchronization.
+- Cache recent status results and invalidate them after authentication tasks complete.
+
 ## [1.2.3] - 2026-12-25
 
 - Cache Apple client-secret JWTs and the imported signing key across authorization callbacks.

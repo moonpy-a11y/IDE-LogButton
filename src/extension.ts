@@ -338,6 +338,64 @@ export function createSyncCoordinator(operation: (showSuccess: boolean) => Promi
 	};
 }
 
+export function createGhAuthStatusCoordinator(
+	fetchStatus: (host: string) => Promise<string>,
+	isTaskActive: () => boolean,
+	options: {
+		cacheLifetimeMs?: number;
+		now?: () => number;
+	} = {},
+) {
+	const cacheLifetimeMs = options.cacheLifetimeMs ?? 5_000;
+	const now = options.now ?? Date.now;
+	let cachedOutput: string | undefined;
+	let cachedAt = -Infinity;
+	let cachedHost: string | undefined;
+	let inFlight: Promise<string | undefined> | undefined;
+	let invalidationVersion = 0;
+
+	return {
+		refresh(host: string, force = false): Promise<string | undefined> {
+			if (isTaskActive()) {
+				return Promise.resolve(undefined);
+			}
+			if (inFlight) {
+				return inFlight;
+			}
+			if (!force
+				&& cachedHost === host
+				&& now() - cachedAt < cacheLifetimeMs) {
+				return Promise.resolve(cachedOutput);
+			}
+
+			const versionAtStart = invalidationVersion;
+			const request = fetchStatus(host)
+				.then(output => {
+					if (versionAtStart === invalidationVersion) {
+						cachedHost = host;
+						cachedOutput = output;
+						cachedAt = now();
+					}
+					return versionAtStart === invalidationVersion ? output : undefined;
+				})
+				.finally(() => {
+					if (inFlight === request) {
+						inFlight = undefined;
+					}
+				});
+			inFlight = request;
+			return request;
+		},
+		invalidate(): void {
+			invalidationVersion += 1;
+			cachedOutput = undefined;
+			cachedAt = -Infinity;
+			cachedHost = undefined;
+			inFlight = undefined;
+		},
+	};
+}
+
 async function syncWorkspaceRepositories(showSuccess: boolean): Promise<void> {
 	const gitExtension = vscode.extensions.getExtension<GitExtension>('vscode.git');
 	if (!gitExtension) {
@@ -550,6 +608,10 @@ export function activate(context: vscode.ExtensionContext) {
 	let activeTaskName: string | undefined;
 	let activeTaskExitCode: number | undefined;
 	let statusRequestVersion = 0;
+	const ghAuthStatus = createGhAuthStatusCoordinator(
+		getGhAuthStatus,
+		() => activeTaskName !== undefined,
+	);
 	const updateStatusBar = async () => {
 		const requestVersion = ++statusRequestVersion;
 		if (activeTaskName) {
@@ -558,8 +620,11 @@ export function activate(context: vscode.ExtensionContext) {
 
 		try {
 			const host = getConfiguredGitHubHost();
-			const output = await getGhAuthStatus(host);
+			const output = await ghAuthStatus.refresh(host);
 			if (activeTaskName || requestVersion !== statusRequestVersion) {
+				return;
+			}
+			if (output === undefined) {
 				return;
 			}
 			const state = getGitHubAccessState(getActiveGitHubAccount(output, host));
@@ -608,6 +673,7 @@ export function activate(context: vscode.ExtensionContext) {
 			await vscode.tasks.executeTask(task);
 		} catch (error) {
 			activeTaskName = undefined;
+			ghAuthStatus.invalidate();
 			vscode.window.showErrorMessage(`Could not start GitHub CLI authentication: ${getErrorMessage(error)}`);
 			void updateStatusBar();
 		}
@@ -621,7 +687,29 @@ export function activate(context: vscode.ExtensionContext) {
 		await runAuthTask(switchTaskName, ['auth', 'switch', '--hostname', getConfiguredGitHubHost()]);
 	});
 
-	const refresh = vscode.commands.registerCommand(refreshCommand, updateStatusBar);
+	const refresh = vscode.commands.registerCommand(refreshCommand, async () => {
+		statusRequestVersion += 1;
+		const host = getConfiguredGitHubHost();
+		try {
+			const output = await ghAuthStatus.refresh(host, true);
+			if (activeTaskName || output === undefined) {
+				return;
+			}
+			const state = getGitHubAccessState(getActiveGitHubAccount(output, host));
+			statusBarItem.text = state.text;
+			statusBarItem.tooltip = state.tooltip;
+			statusBarItem.command = state.command;
+			statusBarItem.accessibilityInformation = getStatusBarAccessibilityInfo(state.accountLabel);
+		} catch (error) {
+			if (!activeTaskName) {
+				const state = getGitHubAccessState(undefined, error);
+				statusBarItem.text = state.text;
+				statusBarItem.tooltip = state.tooltip;
+				statusBarItem.command = state.command;
+				statusBarItem.accessibilityInformation = getStatusBarAccessibilityInfo();
+			}
+		}
+	});
 
 	const sync = vscode.commands.registerCommand(syncCommand, async () => {
 		try {
@@ -644,6 +732,7 @@ export function activate(context: vscode.ExtensionContext) {
 		const shouldSync = activeTaskExitCode === 0;
 		activeTaskName = undefined;
 		activeTaskExitCode = undefined;
+		ghAuthStatus.invalidate();
 		void updateStatusBar();
 		if (shouldSync) {
 			void requestGitSync(true).catch(error => {
@@ -669,8 +758,11 @@ export function activate(context: vscode.ExtensionContext) {
 	void updateStatusBar();
 	if (vscode.workspace.getConfiguration('github-sign-in').get<boolean>('syncOnLaunch', true)) {
 		const host = getConfiguredGitHubHost();
-		void getGhAuthStatus(host)
+		void ghAuthStatus.refresh(host)
 			.then(async output => {
+				if (output === undefined) {
+					return undefined;
+				}
 				if (getActiveGitHubAccount(output, host)) {
 					return requestGitSync(false);
 				}

@@ -3,7 +3,7 @@
   "displayName": "GitHub Sign In",
   "description": "Sign in to GitHub from VS Code using GitHub CLI.",
   "publisher": "moonpy-a11y",
-  "version": "1.2.3",
+  "version": "2.0.0",
   "engines": {
     "vscode": "^1.140.0"
   },
