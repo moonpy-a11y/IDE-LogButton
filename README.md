@@ -69,6 +69,8 @@ In VS Code, set `github-sign-in.authBrokerUrl` to the broker's HTTPS base URL an
 
 Run `npm install`, then `npm test`. In a headless Linux container, run `xvfb-run -a npm test`. Press `F5` to launch an Extension Development Host and try the status-bar button.
 
+[GitHub Codespaces login guide](docs/codespaces-login-guide.md)
+
 [![F5 button view](<images/F5 button view.png>)](<images/F5 button view.png>)
 
 [![VS Code Login Button UI](<images/VS Code Login Button UI.png>)](<images/VS Code Login Button UI.png>)
