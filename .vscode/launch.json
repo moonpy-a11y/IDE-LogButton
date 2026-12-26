@@ -15,7 +15,12 @@
 			"outFiles": [
 				"${workspaceFolder}/out/**/*.js"
 			],
-			"preLaunchTask": "${defaultBuildTask}"
+			"preLaunchTask": "${defaultBuildTask}",
+			"env": {
+				"GH_CONFIG_DIR": "/tmp/ide-logbutton-demo-gh",
+				"GITHUB_TOKEN": null,
+				"GH_TOKEN": null
+			}
 		}
 	]
 }
