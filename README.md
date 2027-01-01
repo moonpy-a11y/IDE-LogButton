@@ -42,7 +42,15 @@ The project also includes an optional authentication broker for Google and Apple
 - For GitHub Enterprise, set `github-sign-in.host` to the enterprise hostname before signing in.
 - To sign out, run `gh auth logout` in a terminal. The status bar refreshes when VS Code regains focus or when you run **GitHub CLI: Refresh Status**.
 
-The extension reads `gh auth status` to show the active account. It does not store or handle authentication tokens; GitHub CLI manages authentication and credentials.
+The extension reads `gh auth status` to show the active account. GitHub CLI manages its own authentication and Git credentials; the optional PAT fallback described below is stored separately and is never used for Git credentials.
+
+### Personal Access Token fallback
+
+As an opt-in fallback, run **GitHub PAT: Store Personal Access Token** from the Command Palette. The extension asks for confirmation before storing or replacing the token. PAT credentials are stored only in VS Code `SecretStorage`, never in workspace settings, global settings, source code, or plaintext files. Run **GitHub PAT: Remove Stored Personal Access Token** to sign out and remove it.
+
+When GitHub CLI is unavailable or signed out, the status bar can show the stored PAT account as a fallback. Run **GitHub PAT: Validate Stored Personal Access Token** to verify it explicitly against the configured host.
+
+The PAT is validated against `github.com` or the hostname in `github-sign-in.host`. It is not used to configure Git credentials: GitHub CLI continues to manage Git authentication. GitHub CLI sign-in remains the primary authentication method.
 
 ### Google and Apple account linking
 

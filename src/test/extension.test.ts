@@ -3,11 +3,15 @@ import * as assert from 'assert';
 import * as vscode from 'vscode';
 
 import {
+	createPatSecretStore,
 	createGhAuthStatusCoordinator,
 	createSyncCoordinator,
 	getActiveGitHubAccount,
 	getGitHubAccessState,
+	getPatFallbackAccessState,
+	getPatApiUrl,
 	syncRepositories,
+	validatePat,
 } from '../extension';
 
 suite('GitHub Sign In', () => {
@@ -21,6 +25,82 @@ suite('GitHub Sign In', () => {
 		assert.ok(commands.includes('github-sign-in.switchAccount'));
 		assert.ok(commands.includes('github-sign-in.refresh'));
 		assert.ok(commands.includes('github-sign-in.syncWorkspace'));
+		assert.ok(commands.includes('github-sign-in.signInWithPat'));
+		assert.ok(commands.includes('github-sign-in.signOutPat'));
+		assert.ok(commands.includes('github-sign-in.validatePat'));
+	});
+
+	test('uses a stored PAT as a status fallback without replacing GitHub CLI sign-in', () => {
+		const cliState = getGitHubAccessState('octocat');
+		const patState = getPatFallbackAccessState('enterprise-user', 'ghe.example.com');
+
+		assert.strictEqual(cliState.status, 'signed-in');
+		assert.strictEqual(cliState.accountLabel, 'octocat');
+		assert.match(patState.text, /\(PAT\)$/);
+		assert.strictEqual(patState.command, 'github-sign-in.signOutPat');
+		assert.match(patState.tooltip, /GitHub CLI remains the primary/);
+	});
+
+	test('stores and replaces PAT credentials only in SecretStorage', async () => {
+		const values = new Map<string, string>();
+		const secrets = {
+			get: async (key: string) => values.get(key),
+			store: async (key: string, value: string) => { values.set(key, value); },
+			delete: async (key: string) => { values.delete(key); },
+		};
+		const store = createPatSecretStore(secrets);
+
+		await store.store('github.com', 'first-token', 'octocat');
+		assert.strictEqual((await store.get('github.com'))?.token, 'first-token');
+		assert.strictEqual(values.size, 1);
+		assert.ok([...values.keys()][0].startsWith('github-sign-in.pat:'));
+
+		await store.store('github.com', 'replacement-token', 'octocat');
+		assert.strictEqual((await store.get('github.com'))?.token, 'replacement-token');
+		assert.strictEqual(values.size, 1);
+
+		await store.remove('github.com');
+		assert.strictEqual(await store.get('github.com'), undefined);
+		assert.strictEqual(values.size, 0);
+	});
+
+	test('rejects invalid PAT credentials', async () => {
+		await assert.rejects(
+			validatePat('bad-token', 'github.com', async () => new Response('{}', { status: 401 })),
+			/invalid or expired/,
+		);
+	});
+
+	test('reports host mismatch for a PAT that cannot access the configured host', async () => {
+		await assert.rejects(
+			validatePat('enterprise-token', 'github.com', async () => new Response('{}', { status: 404 })),
+			/different GitHub host/,
+		);
+		assert.strictEqual(
+			getPatApiUrl('ghe.example.com'),
+			'https://ghe.example.com/api/v3/user',
+		);
+		assert.strictEqual(getPatApiUrl('github.com'), 'https://api.github.com/user');
+	});
+
+	test('validates a PAT for the configured GitHub host', async () => {
+		let requestedUrl = '';
+		let authorization = '';
+		const login = await validatePat(
+			'valid-token',
+			'ghe.example.com',
+			async (url, init) => {
+				requestedUrl = url;
+				authorization = new Headers(init?.headers).get('authorization') ?? '';
+				return new Response(JSON.stringify({ login: 'enterprise-user' }), {
+					status: 200,
+					headers: { 'content-type': 'application/json' },
+				});
+			},
+		);
+		assert.strictEqual(login, 'enterprise-user');
+		assert.strictEqual(requestedUrl, 'https://ghe.example.com/api/v3/user');
+		assert.strictEqual(authorization, 'Bearer valid-token');
 	});
 
 	test('handles the active GitHub CLI account', () => {
