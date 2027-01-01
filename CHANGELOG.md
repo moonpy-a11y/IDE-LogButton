@@ -6,6 +6,11 @@ Check [Keep a Changelog](http://keepachangelog.com/) for recommendations on how 
 
 ## [Unreleased]
 
+## [2.0.1] - 2027-01-01
+
+- Replace broad auth-state cleanup scans with per-entry expiry queues.
+- Bound identity-link writes and provider lookups in one SQLite transaction.
+
 ## [2.0.0] - 2026-12-25
 
 - Deduplicate concurrent GitHub CLI status checks across activation, focus, refresh, and launch synchronization.
