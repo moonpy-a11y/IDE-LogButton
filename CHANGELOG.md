@@ -6,6 +6,9 @@ Check [Keep a Changelog](http://keepachangelog.com/) for recommendations on how 
 
 ## [Unreleased]
 
+- Add an opt-in Personal Access Token fallback using VS Code SecretStorage.
+- Add PAT store and sign-out commands for GitHub.com and configured GitHub Enterprise hosts.
+
 ## [2.0.1] - 2027-01-01
 
 - Replace broad auth-state cleanup scans with per-entry expiry queues.

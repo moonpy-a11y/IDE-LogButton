@@ -10,8 +10,12 @@ const providerSignInCommand = 'github-sign-in.providerAccount';
 const googleSignInCommand = 'github-sign-in.signInWithGoogle';
 const appleSignInCommand = 'github-sign-in.signInWithApple';
 const clearProviderAccountCommand = 'github-sign-in.clearProviderAccount';
+const patSignInCommand = 'github-sign-in.signInWithPat';
+const patSignOutCommand = 'github-sign-in.signOutPat';
+const patValidateCommand = 'github-sign-in.validatePat';
 const defaultGitHubHost = 'github.com';
 const linkedAccountStorageKey = 'github-sign-in.linkedProviderAccounts';
+const patSecretKeyPrefix = 'github-sign-in.pat';
 const loginTaskName = 'GitHub CLI: Sign In';
 const switchTaskName = 'GitHub CLI: Switch Account';
 const extensionAuthority = 'moonpy-a11y.github-sign-in';
@@ -59,6 +63,16 @@ export function getStatusBarAccessibilityInfo(accountLabel?: string): vscode.Acc
 	return {
 		label: accountLabel ? `GitHub account ${accountLabel} button` : 'GitHub sign in button',
 		role: 'button',
+	};
+}
+
+export function getPatFallbackAccessState(accountLabel: string, host: string): GitHubAccessState {
+	return {
+		status: 'signed-in',
+		text: `$(github) ${accountLabel} (PAT)`,
+		tooltip: `PAT fallback is stored for ${accountLabel} on ${host}. GitHub CLI remains the primary sign-in and manages Git credentials.`,
+		command: patSignOutCommand,
+		accountLabel,
 	};
 }
 
@@ -130,6 +144,123 @@ export function getErrorMessage(error: unknown): string {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === 'object' && value !== null;
+}
+
+export function normalizeGitHubHost(host: string): string {
+	const normalized = host.trim().replace(/\/$/, '').toLowerCase();
+	if (!normalized
+		|| normalized.includes('://')
+		|| normalized.includes('/')
+		|| normalized.includes('?')
+		|| normalized.includes('#')
+		|| !/^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)(?:\.(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?))*$/.test(normalized)) {
+		throw new Error('GitHub host must be a hostname without a scheme or path.');
+	}
+	return normalized;
+}
+
+export function getPatApiUrl(host: string): string {
+	const normalizedHost = normalizeGitHubHost(host);
+	return normalizedHost === defaultGitHubHost
+		? 'https://api.github.com/user'
+		: `https://${normalizedHost}/api/v3/user`;
+}
+
+export type PatCredential = {
+	host: string;
+	token: string;
+	login: string;
+};
+
+export type PatSecretStorage = {
+	get(key: string): Thenable<string | undefined>;
+	store(key: string, value: string): Thenable<void>;
+	delete(key: string): Thenable<void>;
+};
+
+function getPatSecretKey(host: string): string {
+	return `${patSecretKeyPrefix}:${normalizeGitHubHost(host)}`;
+}
+
+export function createPatSecretStore(secrets: PatSecretStorage) {
+	return {
+		async get(host: string): Promise<PatCredential | undefined> {
+			const value = await secrets.get(getPatSecretKey(host));
+			if (!value) {
+				return undefined;
+			}
+			const parsed: unknown = JSON.parse(value);
+			if (!isRecord(parsed)
+				|| typeof parsed.host !== 'string'
+				|| typeof parsed.token !== 'string'
+				|| typeof parsed.login !== 'string'
+				|| normalizeGitHubHost(parsed.host) !== normalizeGitHubHost(host)) {
+				await secrets.delete(getPatSecretKey(host));
+				return undefined;
+			}
+			return { host: parsed.host, token: parsed.token, login: parsed.login };
+		},
+		async store(host: string, token: string, login: string): Promise<PatCredential> {
+			const normalizedHost = normalizeGitHubHost(host);
+			const credential = { host: normalizedHost, token: token.trim(), login };
+			await secrets.store(getPatSecretKey(normalizedHost), JSON.stringify(credential));
+			return credential;
+		},
+		async remove(host: string): Promise<void> {
+			await secrets.delete(getPatSecretKey(host));
+		},
+	};
+}
+
+export async function validatePat(
+	token: string,
+	host: string,
+	fetchImpl: (url: string, init?: RequestInit) => Promise<Response> = fetch,
+): Promise<string> {
+	const normalizedToken = token.trim();
+	if (!normalizedToken) {
+		throw new Error('A personal access token is required.');
+	}
+	const normalizedHost = normalizeGitHubHost(host);
+	let response: Response;
+	try {
+		response = await fetchImpl(getPatApiUrl(normalizedHost), {
+			method: 'GET',
+			headers: {
+				accept: 'application/vnd.github+json',
+				authorization: `Bearer ${normalizedToken}`,
+				'x-github-api-version': '2022-11-28',
+			},
+			redirect: 'manual',
+			signal: AbortSignal.timeout(15_000),
+		});
+	} catch (error) {
+		throw new Error(`Could not verify the PAT with ${normalizedHost}: ${getErrorMessage(error)}`);
+	}
+
+	if (response.status === 401) {
+		throw new Error('The personal access token is invalid or expired.');
+	}
+	if (response.status === 404) {
+		throw new Error(`The PAT could not access ${normalizedHost}. It may belong to a different GitHub host.`);
+	}
+	if (response.status === 403) {
+		throw new Error('The personal access token was rejected; verify it and its permissions.');
+	}
+	if (response.status >= 300) {
+		throw new Error(`PAT validation failed for ${normalizedHost} (${response.status}).`);
+	}
+
+	let result: unknown;
+	try {
+		result = await response.json();
+	} catch {
+		throw new Error('GitHub returned an invalid response while validating the PAT.');
+	}
+	if (!isRecord(result) || typeof result.login !== 'string' || !result.login.trim()) {
+		throw new Error('GitHub returned account information that could not be verified.');
+	}
+	return result.login.trim();
 }
 
 function getConfiguredGitHubHost(): string {
@@ -431,6 +562,89 @@ export function activate(context: vscode.ExtensionContext) {
 	providerStatusBarItem.show();
 	context.subscriptions.push(providerStatusBarItem);
 	const pendingProviderSignIns = new Map<string, { provider: Provider; expiresAt: number }>();
+	const patSecrets = createPatSecretStore(context.secrets);
+
+	const signInWithPat = vscode.commands.registerCommand(patSignInCommand, async () => {
+		let host: string;
+		try {
+			host = getConfiguredGitHubHost();
+		} catch (error) {
+			vscode.window.showErrorMessage(`PAT sign-in failed: ${getErrorMessage(error)}`);
+			return;
+		}
+
+		const existing = await patSecrets.get(host);
+		const token = await vscode.window.showInputBox({
+			prompt: `Enter a personal access token for ${host}`,
+			password: true,
+			ignoreFocusOut: true,
+			placeHolder: existing ? 'Enter replacement token' : 'GitHub personal access token',
+		});
+		if (token === undefined) {
+			return;
+		}
+
+		try {
+			const login = await validatePat(token, host);
+			const confirmation = await vscode.window.showWarningMessage(
+				existing
+					? `Replace the stored PAT for ${host} (currently ${existing.login})?`
+					: `Store a PAT for ${host} securely in VS Code SecretStorage?`,
+				{ modal: true },
+				existing ? 'Replace PAT' : 'Store PAT',
+			);
+			if (confirmation !== (existing ? 'Replace PAT' : 'Store PAT')) {
+				return;
+			}
+			await patSecrets.store(host, token, login);
+			vscode.window.showInformationMessage(
+				`PAT stored for ${login} on ${host}. Git credentials remain managed by GitHub CLI.`,
+			);
+		} catch (error) {
+			vscode.window.showErrorMessage(`PAT sign-in failed: ${getErrorMessage(error)}`);
+		}
+	});
+
+	const signOutPat = vscode.commands.registerCommand(patSignOutCommand, async () => {
+		let host: string;
+		try {
+			host = getConfiguredGitHubHost();
+		} catch (error) {
+			vscode.window.showErrorMessage(`PAT sign-out failed: ${getErrorMessage(error)}`);
+			return;
+		}
+		const existing = await patSecrets.get(host);
+		if (!existing) {
+			vscode.window.showInformationMessage(`No stored PAT exists for ${host}.`);
+			return;
+		}
+		const confirmation = await vscode.window.showWarningMessage(
+			`Remove the stored PAT for ${existing.login} on ${host}?`,
+			{ modal: true },
+			'Remove PAT',
+		);
+		if (confirmation !== 'Remove PAT') {
+			return;
+		}
+		await patSecrets.remove(host);
+		vscode.window.showInformationMessage(`Removed the stored PAT for ${host}.`);
+	});
+
+	const validatePatCommand = vscode.commands.registerCommand(patValidateCommand, async () => {
+		let host: string;
+		try {
+			host = getConfiguredGitHubHost();
+			const credential = await patSecrets.get(host);
+			if (!credential) {
+				vscode.window.showInformationMessage(`No stored PAT exists for ${host}.`);
+				return;
+			}
+			const login = await validatePat(credential.token, host);
+			vscode.window.showInformationMessage(`PAT is valid for ${login} on ${host}.`);
+		} catch (error) {
+			vscode.window.showErrorMessage(`PAT validation failed: ${getErrorMessage(error)}`);
+		}
+	});
 
 	const getLinkedProviderAccounts = () =>
 		context.globalState.get<Record<string, LinkedProviderAccount>>(linkedAccountStorageKey, {});
@@ -627,7 +841,13 @@ export function activate(context: vscode.ExtensionContext) {
 			if (output === undefined) {
 				return;
 			}
-			const state = getGitHubAccessState(getActiveGitHubAccount(output, host));
+			const account = getActiveGitHubAccount(output, host);
+			const pat = !account ? await patSecrets.get(host) : undefined;
+			const state = account
+				? getGitHubAccessState(account)
+				: pat
+					? getPatFallbackAccessState(pat.login, host)
+					: getGitHubAccessState(undefined);
 			statusBarItem.text = state.text;
 			statusBarItem.tooltip = state.tooltip;
 			statusBarItem.command = state.command;
@@ -636,7 +856,11 @@ export function activate(context: vscode.ExtensionContext) {
 			if (activeTaskName || requestVersion !== statusRequestVersion) {
 				return;
 			}
-			const state = getGitHubAccessState(undefined, error);
+			const host = getConfiguredGitHubHost();
+			const pat = await patSecrets.get(host);
+			const state = pat
+				? getPatFallbackAccessState(pat.login, host)
+				: getGitHubAccessState(undefined, error);
 			statusBarItem.text = state.text;
 			statusBarItem.tooltip = state.tooltip;
 			statusBarItem.command = state.command;
@@ -695,14 +919,29 @@ export function activate(context: vscode.ExtensionContext) {
 			if (activeTaskName || output === undefined) {
 				return;
 			}
-			const state = getGitHubAccessState(getActiveGitHubAccount(output, host));
+			const account = getActiveGitHubAccount(output, host);
+			const pat = !account ? await patSecrets.get(host) : undefined;
+			const state = account
+				? getGitHubAccessState(account)
+				: pat
+					? getPatFallbackAccessState(pat.login, host)
+					: getGitHubAccessState(undefined);
 			statusBarItem.text = state.text;
 			statusBarItem.tooltip = state.tooltip;
 			statusBarItem.command = state.command;
 			statusBarItem.accessibilityInformation = getStatusBarAccessibilityInfo(state.accountLabel);
 		} catch (error) {
 			if (!activeTaskName) {
-				const state = getGitHubAccessState(undefined, error);
+				let state: GitHubAccessState;
+				try {
+					const host = getConfiguredGitHubHost();
+					const pat = await patSecrets.get(host);
+					state = pat
+						? getPatFallbackAccessState(pat.login, host)
+						: getGitHubAccessState(undefined, error);
+				} catch {
+					state = getGitHubAccessState(undefined, error);
+				}
 				statusBarItem.text = state.text;
 				statusBarItem.tooltip = state.tooltip;
 				statusBarItem.command = state.command;
@@ -754,7 +993,18 @@ export function activate(context: vscode.ExtensionContext) {
 		}
 	});
 
-	context.subscriptions.push(signIn, switchAccount, refresh, sync, windowStateChanged, taskEnded, taskProcessEnded);
+	context.subscriptions.push(
+		signIn,
+		switchAccount,
+		refresh,
+		sync,
+		signInWithPat,
+		signOutPat,
+		validatePatCommand,
+		windowStateChanged,
+		taskEnded,
+		taskProcessEnded,
+	);
 	void updateStatusBar();
 	if (vscode.workspace.getConfiguration('github-sign-in').get<boolean>('syncOnLaunch', true)) {
 		const host = getConfiguredGitHubHost();

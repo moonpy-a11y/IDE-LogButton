@@ -1,7 +1,7 @@
 {
   "name": "github-sign-in",
   "displayName": "GitHub Sign In",
-  "description": "Sign in to GitHub from VS Code using GitHub CLI.",
+  "description": "Sign in to GitHub from VS Code using GitHub CLI, with an opt-in PAT fallback.",
   "publisher": "moonpy-a11y",
   "version": "2.0.1",
   "engines": {
@@ -47,6 +47,18 @@
       {
         "command": "github-sign-in.clearProviderAccount",
         "title": "Account: Clear Local Linked Account"
+      },
+      {
+        "command": "github-sign-in.signInWithPat",
+        "title": "GitHub PAT: Store Personal Access Token"
+      },
+      {
+        "command": "github-sign-in.signOutPat",
+        "title": "GitHub PAT: Remove Stored Personal Access Token"
+      },
+      {
+        "command": "github-sign-in.validatePat",
+        "title": "GitHub PAT: Validate Stored Personal Access Token"
       }
     ],
     "configuration": {
